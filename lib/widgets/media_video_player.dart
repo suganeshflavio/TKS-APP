@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:video_player/video_player.dart';
 
+import '../models/watch_history.dart';
 import 'video_thumbnail.dart';
 
 const _speedOptions = [1.0, 1.5, 2.0, 2.5, 3.0];
@@ -24,26 +26,49 @@ class MediaVideoPlayer extends StatefulWidget {
     super.key,
     required this.videoUrl,
     this.thumbnailUrl,
+    this.onWatchReport,
   });
 
   final String videoUrl;
   final String? thumbnailUrl;
+  final void Function(VideoWatchReport report)? onWatchReport;
 
   @override
   State<MediaVideoPlayer> createState() => _MediaVideoPlayerState();
 }
 
-class _MediaVideoPlayerState extends State<MediaVideoPlayer> {
+class _MediaVideoPlayerState extends State<MediaVideoPlayer>
+    with WidgetsBindingObserver {
+  static final Random _random = Random();
+
   VideoPlayerController? _controller;
   Timer? _autoHideTimer;
+  Timer? _watchFlushTimer;
   bool _controlsVisible = true;
   bool _hasError = false;
   double _speed = 1.0;
 
+  String _sessionId = '';
+  bool _hasStartedPlayback = false;
+  bool _wasPlaying = false;
+  bool _reportedCompletion = false;
+  DateTime? _playingSince;
+  int _pendingWatchMs = 0;
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _initController();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.detached) {
+      _flushWatchProgress(forceFinal: true);
+    }
   }
 
   @override
@@ -55,7 +80,17 @@ class _MediaVideoPlayerState extends State<MediaVideoPlayer> {
     }
   }
 
+  String _generateSessionId() =>
+      '${DateTime.now().microsecondsSinceEpoch}-${_random.nextInt(0x7fffffff)}';
+
   void _initController() {
+    _sessionId = _generateSessionId();
+    _hasStartedPlayback = false;
+    _wasPlaying = false;
+    _reportedCompletion = false;
+    _playingSince = null;
+    _pendingWatchMs = 0;
+
     final resolvedUrl = VideoThumbnail.resolveUrl(widget.videoUrl);
     if (resolvedUrl == null) {
       setState(() {
@@ -86,7 +121,100 @@ class _MediaVideoPlayerState extends State<MediaVideoPlayer> {
     _scheduleAutoHide();
   }
 
+  void _startWatchFlushTimer() {
+    _watchFlushTimer?.cancel();
+    _watchFlushTimer = Timer.periodic(const Duration(seconds: 15), (_) {
+      _flushWatchProgress();
+    });
+  }
+
+  void _accumulateElapsedPlayback() {
+    final started = _playingSince;
+    if (started == null) return;
+    final elapsedMs = DateTime.now().difference(started).inMilliseconds;
+    if (elapsedMs > 0) {
+      _pendingWatchMs += elapsedMs;
+    }
+    _playingSince = _wasPlaying ? DateTime.now() : null;
+  }
+
+  void _emitWatchReport({
+    required int deltaSeconds,
+    required VideoPlayerValue value,
+    required bool completed,
+  }) {
+    final callback = widget.onWatchReport;
+    if (callback == null || _sessionId.isEmpty) return;
+
+    final durationSec = value.duration.inSeconds > 0 ? value.duration.inSeconds : 0;
+    final rawPosSec = value.position.inSeconds > 0 ? value.position.inSeconds : 0;
+    final positionSec = durationSec > 0 ? rawPosSec.clamp(0, durationSec) : rawPosSec;
+
+    callback(
+      VideoWatchReport(
+        sessionId: _sessionId,
+        watchedSecondsDelta: deltaSeconds,
+        lastPositionSeconds: positionSec,
+        videoDurationSeconds: durationSec,
+        completed: completed,
+      ),
+    );
+  }
+
+  void _flushWatchProgress({
+    bool forceFinal = false,
+    VideoPlayerValue? valueOverride,
+  }) {
+    if (!_hasStartedPlayback) return;
+    final value = valueOverride ?? _controller?.value;
+    if (value == null || !value.isInitialized) return;
+
+    if (_wasPlaying) {
+      _accumulateElapsedPlayback();
+    }
+
+    var wholeSeconds = _pendingWatchMs ~/ 1000;
+    _pendingWatchMs -= wholeSeconds * 1000;
+
+    if (forceFinal && wholeSeconds == 0 && _pendingWatchMs >= 500) {
+      wholeSeconds = 1;
+      _pendingWatchMs = 0;
+    }
+
+    final durationSec = value.duration.inSeconds;
+    final rawPosSec = value.position.inSeconds > 0 ? value.position.inSeconds : 0;
+    final positionSec = durationSec > 0 ? rawPosSec.clamp(0, durationSec) : rawPosSec;
+    final isNearEnd =
+        durationSec > 0 && positionSec >= (durationSec * 0.9).floor();
+    final completedNow = isNearEnd && !_reportedCompletion;
+    if (completedNow) {
+      _reportedCompletion = true;
+    }
+
+    if (wholeSeconds > 0 || completedNow) {
+      _emitWatchReport(
+        deltaSeconds: wholeSeconds,
+        value: value,
+        completed: _reportedCompletion,
+      );
+    }
+  }
+
+  void _stopPlaybackWatchTimer({required bool flush}) {
+    _watchFlushTimer?.cancel();
+    _watchFlushTimer = null;
+    if (_wasPlaying) {
+      _accumulateElapsedPlayback();
+      _wasPlaying = false;
+      _playingSince = null;
+    }
+    if (flush) {
+      _flushWatchProgress(forceFinal: true);
+    }
+  }
+
   void _disposeController() {
+    _stopPlaybackWatchTimer(flush: true);
     _autoHideTimer?.cancel();
     _controller?.removeListener(_onValueChanged);
     _controller?.dispose();
@@ -99,13 +227,47 @@ class _MediaVideoPlayerState extends State<MediaVideoPlayer> {
   }
 
   void _onValueChanged() {
-    if (!mounted) return;
-    final hasControllerError = _controller?.value.hasError ?? false;
-    if (hasControllerError && !_hasError) {
-      setState(() => _hasError = true);
+    final controller = _controller;
+    if (controller == null) return;
+    final value = controller.value;
+
+    if (value.hasError && !_hasError) {
+      _stopPlaybackWatchTimer(flush: true);
+      if (mounted) {
+        setState(() => _hasError = true);
+      }
       return;
     }
-    setState(() {});
+
+    if (value.isInitialized) {
+      final isActivelyPlaying =
+          value.isPlaying && !value.isBuffering && !value.hasError;
+
+      if (isActivelyPlaying && !_wasPlaying) {
+        _wasPlaying = true;
+        _playingSince = DateTime.now();
+        if (!_hasStartedPlayback) {
+          _hasStartedPlayback = true;
+          _emitWatchReport(
+            deltaSeconds: 0,
+            value: value,
+            completed: _reportedCompletion,
+          );
+        }
+        _startWatchFlushTimer();
+      } else if (!isActivelyPlaying && _wasPlaying) {
+        _accumulateElapsedPlayback();
+        _wasPlaying = false;
+        _playingSince = null;
+        _watchFlushTimer?.cancel();
+        _watchFlushTimer = null;
+        _flushWatchProgress(forceFinal: true, valueOverride: value);
+      }
+    }
+
+    if (mounted) {
+      setState(() {});
+    }
   }
 
   void _scheduleAutoHide() {
@@ -175,6 +337,7 @@ class _MediaVideoPlayerState extends State<MediaVideoPlayer> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _disposeController();
     super.dispose();
   }

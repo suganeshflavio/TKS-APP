@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../core/network/api_client.dart';
@@ -7,8 +9,10 @@ import '../core/theme/app_typography.dart';
 import '../models/catalog_models.dart';
 import '../models/notes_item.dart';
 import '../models/video_lesson.dart';
+import '../models/watch_history.dart';
 import '../repositories/notes_repository.dart';
 import '../repositories/video_repository.dart';
+import '../repositories/watch_history_repository.dart';
 import '../widgets/app_background.dart';
 import '../widgets/comments_section.dart';
 import '../widgets/custom_card.dart';
@@ -30,6 +34,19 @@ class TopicDetailPage extends StatefulWidget {
 class _TopicDetailPageState extends State<TopicDetailPage> {
   final _videoRepository = VideoRepository(ApiClient());
   final _notesRepository = NotesRepository(ApiClient());
+  final _watchHistoryRepository = WatchHistoryRepository(ApiClient());
+
+  void _reportWatchHistory(String videoId, VideoWatchReport report) {
+    unawaited(
+      _watchHistoryRepository
+          .recordWatchProgress(
+            videoId: videoId,
+            topicId: widget.topic.id,
+            report: report,
+          )
+          .catchError((Object _) {}),
+    );
+  }
 
   TopicContentRef? _selectedVideo;
   Future<VideoLesson>? _videoFuture;
@@ -135,6 +152,8 @@ class _TopicDetailPageState extends State<TopicDetailPage> {
                     key: ValueKey(video.id),
                     videoUrl: video.videoUrl,
                     thumbnailUrl: video.thumbnailUrl,
+                    onWatchReport: (report) =>
+                        _reportWatchHistory(video.id, report),
                   ),
                 );
               },
